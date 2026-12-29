@@ -136,6 +136,18 @@ internal interface ProgramDao {
             " AND id = :id")
     fun deleteById(id: Int)
 
+    @Query("DELETE FROM programs WHERE connection_id = :connectionId AND id = :id")
+    fun deleteById(id: Int, connectionId: Int)
+
+    @Query("DELETE FROM programs WHERE connection_id = :connectionId")
+    fun deleteForConnection(connectionId: Int)
+
+    @Transaction
+    fun replaceForConnection(connectionId: Int, programs: List<ProgramEntity>) {
+        deleteForConnection(connectionId)
+        insert(programs)
+    }
+
     @Query("DELETE FROM programs")
     fun deleteAll()
 

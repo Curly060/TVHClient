@@ -38,6 +38,19 @@ class ProgramDataSource(private val db: AppRoomDatabase) : DataSourceInterface<P
         }
     }
 
+    // Called by the HTSP reader so each change is persisted before handling the next message.
+    fun saveServerEvents(items: List<Program>) {
+        if (items.isNotEmpty()) {
+            runBlocking(Dispatchers.IO) { db.programDao.insert(items.map(ProgramEntity::from)) }
+        }
+    }
+
+    fun replaceServerGuide(connectionId: Int, items: Collection<Program>) {
+        runBlocking(Dispatchers.IO) {
+            db.programDao.replaceForConnection(connectionId, items.map(ProgramEntity::from))
+        }
+    }
+
     override fun updateItem(item: Program) {
         ioScope.launch { db.programDao.update(ProgramEntity.from(item)) }
     }
@@ -52,6 +65,10 @@ class ProgramDataSource(private val db: AppRoomDatabase) : DataSourceInterface<P
 
     fun removeItemById(id: Int) {
         ioScope.launch { db.programDao.deleteById(id) }
+    }
+
+    fun removeServerEvent(id: Int, connectionId: Int) {
+        runBlocking(Dispatchers.IO) { db.programDao.deleteById(id, connectionId) }
     }
 
     override fun getLiveDataItemCount(): LiveData<Int> {

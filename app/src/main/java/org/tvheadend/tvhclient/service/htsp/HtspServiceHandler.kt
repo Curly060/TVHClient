@@ -56,7 +56,13 @@ class HtspServiceHandler(val context: Context, val appRepository: AppRepository,
     private var htspConnection: HtspConnection? = null
     private val execService: ScheduledExecutorService = Executors.newScheduledThreadPool(10)
 
-    private val pendingEventOps = ArrayList<Program>()
+    private val epgSync = HtspEpgSync(
+            connection.id,
+            appRepository.programData::saveServerEvents,
+            { appRepository.programData.replaceServerGuide(connection.id, it) },
+            { appRepository.programData.getItemById(it) },
+            { appRepository.programData.removeServerEvent(it, connection.id) }
+    )
     private val pendingChannelOps = ArrayList<Channel>()
     private val pendingChannelTagOps = ArrayList<ChannelTag>()
     private val pendingRecordingOps = ArrayList<Recording>()
@@ -173,8 +179,8 @@ class HtspServiceHandler(val context: Context, val appRepository: AppRepository,
             "autorecEntryUpdate" -> onAutorecEntryUpdate(response)
             "autorecEntryDelete" -> onAutorecEntryDelete(response)
             "eventAdd" -> onEventAdd(response)
-            "eventUpdate" -> onEventUpdate(response)
-            "eventDelete" -> onEventDelete(response)
+            "eventUpdate" -> epgSync.updateEvent(response)
+            "eventDelete" -> epgSync.deleteEvent(response)
             "initialSyncCompleted" -> onInitialSyncCompleted()
             "getSysTime" -> onSystemTime(response)
             "getDiskSpace" -> onDiskSpace(response)
@@ -204,7 +210,6 @@ class HtspServiceHandler(val context: Context, val appRepository: AppRepository,
         pendingChannelOps.clear()
         pendingChannelTagOps.clear()
         pendingRecordingOps.clear()
-        pendingEventOps.clear()
 
         initialSyncWithServerRunning = true
 
@@ -225,16 +230,7 @@ class HtspServiceHandler(val context: Context, val appRepository: AppRepository,
             Timber.d("Sending status that sync has started")
             context.sendSyncStateMessage(SyncStateResult.Syncing(SyncState.Started()))
         }
-        if (syncEventsRequired) {
-            Timber.d("Enabling requesting of epg data")
-            Timber.d("Adding field to the enableAsyncMetadata request, epgMaxTime is ${(epgMaxTime + currentTimeInSeconds)}, lastUpdate time is ${(currentTimeInSeconds - 12 * 60 * 60)}")
-
-            enableAsyncMetadataRequest["epg"] = 1
-            enableAsyncMetadataRequest["epgMaxTime"] = epgMaxTime + currentTimeInSeconds
-            // Only provide metadata that has changed since 12 hours ago.
-            // The events past those 12 hours are not relevant and don't need to be sent by the server
-            enableAsyncMetadataRequest["lastUpdate"] = currentTimeInSeconds - 12 * 60 * 60
-        }
+        epgSync.startSnapshot(enableAsyncMetadataRequest, epgMaxTime + currentTimeInSeconds)
 
         htspConnection?.sendMessage(enableAsyncMetadataRequest, object : ServerResponseListener<HtspMessage> {
             override fun handleResponse(response: HtspMessage) {
@@ -262,13 +258,7 @@ class HtspServiceHandler(val context: Context, val appRepository: AppRepository,
             Timber.d("Sync of initial data is not required")
         }
 
-        // Only save any received events when they shall be loaded
-        if (syncEventsRequired) {
-            Timber.d("Sync of all evens is required, saving events")
-            saveAllReceivedEvents()
-        } else {
-            Timber.d("Sync of all evens is not required")
-        }
+        epgSync.completeSnapshot()
 
         // Recordings are always saved to keep up to
         // date with the recording states from the server
@@ -770,44 +760,10 @@ class HtspServiceHandler(val context: Context, val appRepository: AppRepository,
         }
 
         firstEventReceived = true
-        val program = convertMessageToProgramModel(Program(), msg)
-        program.connectionId = connection.id
-
-        if (initialSyncWithServerRunning) {
-            pendingEventOps.add(program)
-
-            if (syncRequired && pendingEventOps.size % 50 == 0) {
-                Timber.d("Sync is running, received ${pendingEventOps.size} program guide events")
-                context.sendSyncStateMessage(SyncStateResult.Syncing(SyncState.InProgress("Received ${pendingEventOps.size} program guide events")))
-            }
-        } else {
-            Timber.d("Adding event ${program.title}")
-            appRepository.programData.addItem(program)
-        }
-    }
-
-    /**
-     * Server to client method.
-     * An epg event has been updated on the server.
-     *
-     * @param msg The message with the updated epg event data
-     */
-    private fun onEventUpdate(msg: HtspMessage) {
-        val program = appRepository.programData.getItemById(msg.getInteger("eventId")) ?: return
-        val updatedProgram = convertMessageToProgramModel(program, msg)
-        Timber.d("Updating event ${updatedProgram.title}")
-        appRepository.programData.updateItem(updatedProgram)
-    }
-
-    /**
-     * Server to client method.
-     * An epg event has been deleted on the server.
-     *
-     * @param msg The message with the epg event id that was deleted
-     */
-    private fun onEventDelete(msg: HtspMessage) {
-        if (msg.containsKey("id")) {
-            appRepository.programData.removeItemById(msg.getInteger("id"))
+        val eventCount = epgSync.addEvent(msg)
+        if (syncRequired && eventCount != null && eventCount % 50 == 0) {
+            Timber.d("Sync is running, received $eventCount program guide events")
+            context.sendSyncStateMessage(SyncStateResult.Syncing(SyncState.InProgress("Received $eventCount program guide events")))
         }
     }
 
@@ -818,7 +774,6 @@ class HtspServiceHandler(val context: Context, val appRepository: AppRepository,
      */
     private fun onGetEvents(message: HtspMessage, intent: Intent) {
 
-        val useEventList = intent.getBooleanExtra("useEventList", false)
         val channelName = intent.getStringExtra("channelName")
 
         if (message.containsKey("events")) {
@@ -830,13 +785,8 @@ class HtspServiceHandler(val context: Context, val appRepository: AppRepository,
                 programs.add(program)
             }
 
-            if (useEventList) {
-                Timber.d("Adding ${programs.size} events to the list for channel $channelName")
-                pendingEventOps.addAll(programs)
-            } else {
-                Timber.d("Saving ${programs.size} events for channel $channelName")
-                appRepository.programData.addItems(programs)
-            }
+            Timber.d("Saving ${programs.size} events for channel $channelName")
+            appRepository.programData.saveServerEvents(programs)
         }
     }
 
@@ -1103,13 +1053,6 @@ class HtspServiceHandler(val context: Context, val appRepository: AppRepository,
         appRepository.recordingData.removeAndAddItems(pendingRecordingOps)
     }
 
-    private fun saveAllReceivedEvents() {
-        Timber.d("Saving ${pendingEventOps.size} new events")
-        if (pendingEventOps.isNotEmpty()) {
-            appRepository.programData.addItems(pendingEventOps)
-        }
-    }
-
     private fun loadAllChannelIcons(channels: List<Channel> = appRepository.channelData.getItems()) {
         Timber.d("Downloading and saving all channel icons...")
 
@@ -1245,8 +1188,7 @@ class HtspServiceHandler(val context: Context, val appRepository: AppRepository,
 
         htspConnection?.sendMessage(request, object : ServerResponseListener<HtspMessage> {
             override fun handleResponse(response: HtspMessage) {
-                val program = convertMessageToProgramModel(Program(), response)
-                appRepository.programData.addItem(program)
+                epgSync.addEvent(response)
             }
         })
     }
@@ -1274,8 +1216,7 @@ class HtspServiceHandler(val context: Context, val appRepository: AppRepository,
     /**
      * Loads a defined number of events for all channels.
      * This method is called by a worker after the initial sync is done.
-     * All loaded events are saved in a temporary list and saved in one
-     * batch into the database when all events were loaded for all channels.
+     * Each response is saved as it arrives, in HTSP message order.
      *
      * @param intent The intent with the parameters e.g. to define how many events shall be loaded
      */
@@ -1292,7 +1233,6 @@ class HtspServiceHandler(val context: Context, val appRepository: AppRepository,
 
             val msgIntent = Intent()
             msgIntent.putExtra("numFollowing", numberOfProgramsToLoad)
-            msgIntent.putExtra("useEventList", true)
             msgIntent.putExtra("channelId", channel.id)
             msgIntent.putExtra("channelName", channel.name)
 
@@ -1313,9 +1253,6 @@ class HtspServiceHandler(val context: Context, val appRepository: AppRepository,
             getEvents(msgIntent)
         }
 
-        appRepository.programData.addItems(pendingEventOps)
-        Timber.d("Saved ${pendingEventOps.size} events for all channels. Database contains ${appRepository.programData.itemCount} events")
-        pendingEventOps.clear()
     }
 
     private fun getEpgQuery(intent: Intent) {
